@@ -153,7 +153,6 @@ def configuration(run_args):
         CONFIG['UseOverallRunStats'] = True		  # For testing, data analyisis and graphing
         CONFIG['GetIndividualRunData'] = True
     elif CONFIG['GetAgeDistribution']:
-        CONFIG['GetLifespanDistribution'] = False  # For testing, data analyisis and graphing
         CONFIG['GetIndividualRunData'] = False
         CONFIG['UseOverallRunStats'] = False		  # For testing, data analyisis and graphing
 
