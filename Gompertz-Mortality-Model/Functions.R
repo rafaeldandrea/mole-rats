@@ -1,602 +1,197 @@
-library(tidyverse)
-library(pracma)
+# Gompertz mortality model. Base R, one diploid locus, complete mutant dominance.
+# Fixed initial age counts from the original K = 100 initializer.
+# Keeping these counts independent of the calibrated rates preserves time zero.
+initial_age = rep(0:4, c(65, 23, 8, 3, 1))
 
+# Fecundity is annual per queen (linear) or per female (exponential).
+# Only the last three rows can be used for an invasion.
+settings = data.frame(
+  arm = c('A_linear', 'A_exponential', 'linear', 'exponential', 'matched_exp'),
+  model = c('linear', 'exponential', 'linear', 'exponential', 'exponential'),
+  density_dependence = c(.01, .01, .00561, .00495, .00564),
+  fecundity = c(100, 2, 99, 1.98, 1.785),
+  legacy = c(TRUE, TRUE, FALSE, FALSE, FALSE)
+)
 
-# Better sampling function
-resample = \(x, ...) x[sample.int(length(x), ...)]
+Parameters = \(arm){
+  i = match(arm, settings$arm)
+  stopifnot(length(i) == 1L, !is.na(i))
+  as.list(settings[i, ])
+}
 
-# Mortality follows the Gompertz curve
-Mortality = \(
-  age, 
-  N, 
-  density_dependence, 
-  mu0, # mortality at birth (age = 0) when N << K
-  mup0 # derivative of mortality at birth when N << K
+# Conditional probability over [age, age + interval) at constant N.
+Mortality = \(age, N, alpha, beta, density_dependence, interval = .2){
+  duration = ifelse(beta == 0, interval, expm1(beta * interval) / beta)
+  -expm1(-(density_dependence * N * interval + alpha * exp(beta * age) * duration))
+}
+
+# Historical approximation, used only to reconstruct the resident targets.
+LegacyRisk = \(age, N, interval){
+  interval * (1 - exp(-.01 * N) *
+    exp(-.05 / .15 * exp(.15 * (age + interval)) * (exp(.15) - 1)))
+}
+
+# Sex codes 1, 2 and 3 denote female, male and reigning queen.
+# A queen is chosen from all surviving females, with no age restriction.
+RunPopulation = \(
+  seed, parms, delta, p0, neutral = FALSE, census_only = FALSE,
+  maxtime = 1000, keep_queens = TRUE, keep_final = FALSE
 ){
-  
-   beta = 1 / log(1 / (1 - mu0)) * mup0 / (1 - mu0)
-   alpha = mup0 / (1 - mu0) * 1 / (exp(beta) - 1)
- 
-  return(
-    1 - 
-      exp(-density_dependence * N) * 
-      exp(-alpha / beta * exp(beta * age) * (exp(beta) - 1))
+  legacy = parms$legacy
+  if(legacy && !census_only) stop('Historical mortality is for calibration only.')
+  set.seed(seed)
+  dt = .2
+  burnin_step = 50L
+  steps = if(census_only) burnin_step else as.integer(round(maxtime / dt))
+  stopifnot(steps >= burnin_step)
+  linear = parms$model == 'linear'
+  dd = parms$density_dependence
+  lambda = dt * parms$fecundity
+  alpha_m = if(neutral) .05 else 1 / (20 + delta)
+  beta_m = if(neutral) .15 else 1.2
+
+  age = initial_age
+  N = length(age)
+  sex = rep(1:2, length.out = N)
+  a1 = a2 = rep.int(1L, N)
+  id = seq_len(N)
+  last = N
+  episodes = 0L
+  q = integer()
+  log_queens = linear && keep_queens && !census_only
+  if(log_queens){
+    queens = matrix(NA_real_, 32, 11, dimnames = list(NULL, c(
+      'queen_episode_ID', 'queen_individual_ID', 'queen_start_time',
+      'queen_start_age', 'queen_start_allele1', 'queen_start_allele2',
+      'queen_end_time', 'queen_death_observed', 'queen_lifetime_offspring',
+      'reset_at_invasion', 'offspring_after_invasion'
+    )))
+  }
+  if(linear){
+    q = 2L * sample.int(N / 2L, 1L) - 1L
+    sex[q] = 3L
+    episodes = 1L
+    if(log_queens) queens[1, ] = c(1, q, 0, age[q], 1, 1, NA, 0, 0, 0, 0)
+  }
+
+  N_pre = age_pre = p_realized = NA_real_
+  post_steps = sum_N = sum_age = 0
+  reason = 'maxtime'
+  for(step in seq_len(steps)){
+    time = step * dt
+    if(legacy){
+      risk = LegacyRisk(age, N, dt)
+    } else {
+      mutant = (a1 == 2L | a2 == 2L)
+      risk = Mortality(age, N, .05, .15, dd, dt)
+      if(any(mutant)) risk[mutant] = Mortality(age[mutant], N, alpha_m, beta_m, dd, dt)
+    }
+    alive = rbinom(N, 1L, risk) == 0L
+    if(log_queens && length(q) && !alive[q]){
+      queens[episodes, 7:8] = c(time, 1)
+    }
+    sex = sex[alive]
+    age = age[alive] + dt
+    id = id[alive]
+    a1 = a1[alive]
+    a2 = a2[alive]
+    N = length(age)
+    if(linear) q = which(sex == 3L)
+    if(!N){
+      reason = 'population_extinct'
+      break
+    }
+    # As before, check fixation after deaths and before mating.
+    if(step > burnin_step){
+      if(all(a1 == 1L) && all(a2 == 1L)){
+        reason = 'resident_fixed'
+        break
+      }
+      if(all(a1 == 2L) && all(a2 == 2L)){
+        reason = 'mutant_fixed'
+        break
+      }
+    }
+
+    males = which(sex == 2L)
+    if(!length(males) || length(males) == N){
+      if(step == burnin_step) stop('No mating possible at invasion for seed ', seed)
+      next
+    }
+    if(linear && !length(q)){
+      females = which(sex == 1L)
+      q = females[sample.int(length(females), 1L)]
+      sex[q] = 3L
+      episodes = episodes + 1L
+      if(log_queens){
+        if(episodes > nrow(queens)) queens = rbind(queens, queens * NA_real_)
+        queens[episodes, ] = c(episodes, id[q], time, age[q], a1[q], a2[q], NA, 0, 0, 0, 0)
+      }
+    }
+    mothers = if(linear) q else which(sex == 1L)
+    fathers = males[sample.int(length(males), length(mothers), replace = !linear)]
+    k = rpois(length(mothers), lambda)
+    B = sum(k)
+    if(log_queens){
+      queens[episodes, 9] = queens[episodes, 9] + B
+      if(step > burnin_step) queens[episodes, 11] = queens[episodes, 11] + B
+    }
+    if(B){
+      # One mate per mother per step. All her offspring share the same father.
+      dam = rep.int(mothers, k)
+      sire = rep.int(fathers, k)
+      sex = c(sex, sample.int(2L, B, replace = TRUE))
+      maternal = a1[dam]
+      paternal = a1[sire]
+      take = sample.int(2L, B, replace = TRUE) == 2L
+      maternal[take] = a2[dam[take]]
+      take = sample.int(2L, B, replace = TRUE) == 2L
+      paternal[take] = a2[sire[take]]
+      a1 = c(a1, maternal)
+      a2 = c(a2, paternal)
+      age = c(age, numeric(B))
+      id = c(id, last + seq_len(B))
+      last = last + B
+      N = N + B
+    }
+    if(step == burnin_step){
+      if(census_only) return(list(age = age, sex = sex))
+      N_pre = N
+      age_pre = mean(age)
+      pick = sample.int(N, round(p0 * N))
+      p_realized = length(pick) / N
+      if(log_queens && q %in% pick) queens[episodes, 10] = 1
+      # Retain sex and queen status and reset the selected individuals to age zero.
+      age[pick] = 0
+      a1[pick] = 2L
+      a2[pick] = 2L
+    } else if(step > burnin_step){
+      post_steps = post_steps + 1L
+      sum_N = sum_N + N
+      sum_age = sum_age + mean(age)
+    }
+    if(N >= 1000L){
+      reason = 'population_exceeded_limit'
+      break
+    }
+  }
+
+  if(census_only) stop('Resident census unavailable for seed ', seed)
+  if(log_queens){
+    queens = queens[seq_len(episodes), , drop = FALSE]
+    if(is.na(queens[episodes, 7])) queens[episodes, 7] = time
+  }
+  list(
+    result = c(N_pre = N_pre, age_pre = age_pre, p_realized = p_realized,
+               post_steps = post_steps,
+               N_post = if(post_steps) sum_N / post_steps else NA_real_,
+               age_post = if(post_steps) sum_age / post_steps else NA_real_,
+               time = time, N_final = N, n11 = sum(a1 == 1L & a2 == 1L),
+               n12 = sum(a1 != a2), n22 = sum(a1 == 2L & a2 == 2L),
+               mutant_copies = sum(a1 == 2L) + sum(a2 == 2L)),
+    stop_reason = reason,
+    queens = if(log_queens) queens else NULL,
+    final = if(keep_final) data.frame(individual_ID=id, age=age, sex=c('F','M','Q')[sex],
+                                     allele1=a1, allele2=a2) else NULL
   )
 }
-
-# Number of offspring per year is K in linear population, f0 * N in exponential population
-Fecundity = \(model, N, K, f0){
-  
-   if(model == 'linear') fecundity = K
-   if(model == 'exponential') fecundity = f0
-   return(fecundity)  
-} 
-
-# Determine mortality phenotype based on alleles
-Phenotype = \(L1, L2, dominance){
-   phenotype = 
-      (dominance == 0) * ifelse(any(L1 == 1, L2 == 1), 1, 2) +
-      (dominance == 1) * ifelse(any(L1 == 2, L2 == 2), 2, 1) +
-      (dominance == .5) * ifelse(all(L1 == 1, L2 == 1), 1, ifelse(all(L1 == 2, L2 == 2), 2, 3))
-   
-   return(phenotype)
-}
-
-# Call Exponential or Linear population model
-Model = \(model, ...){
-   if(model == 'exponential') return(Exponential(model, ...))
-   if(model == 'linear') return(Linear(model, ...))
-}
-
-# Exponential Model
-Exponential = \(
-   ID,
-   model,
-   N0,
-   p0,
-   mutant_type,
-   dominance,
-   carrying_capacity,
-   interval,
-   intrinsic_fecundity,
-   m0_wt,
-   m0_mutant,
-   mp0_wt,
-   mp0_mutant,
-   burnin,
-   maxtime,
-   seed,
-   save
-){
-   
-   set.seed(seed)
-   
-   c1 = c(m0_wt, m0_mutant, (m0_wt + m0_mutant) / 2)
-   c2 = c(mp0_wt, mp0_mutant, (mp0_wt + mp0_mutant) / 2)
-   
-   density_dependence = 1 / carrying_capacity
-   
-   time = 0
-   step = 0
-   burnin_steps = floor(burnin / interval)
-   
-   # initial conditions
-   population = 
-      tibble(
-         Time = time,
-         age = 0,
-         sex = rep(c('F', 'M'), N0 / 2),
-         L1 = 1,
-         L2 = 1
-      ) |>
-      rowwise() |>
-      mutate(phenotype = Phenotype(L1, L2, dominance)) |>
-      ungroup() |>
-      mutate(
-         mu0 = c1[phenotype],
-         mup0 = c2[phenotype],
-         mortality = 
-           Mortality(
-             age = 0,
-             N = n(),
-             mu0 = mu0, 
-             mup0 = mup0,
-             density_dependence = density_dependence
-            ),
-         fecundity = 
-            ifelse(
-               sex == 'F',
-               Fecundity(
-                  model = 'exponential', 
-                  N = n(), 
-                  K = carrying_capacity, 
-                  f0 = intrinsic_fecundity
-               ),
-               0
-            )
-      )
-   
-   record = population
-   
-   while(time < maxtime){
-      
-      # update time
-      time = time + interval
-      step = step + 1
-      
-      # deaths
-      death = rbinom(n = nrow(population), size = 1, p = interval * population$mortality)
-      population = population[death == 0, ]
-      
-      # stop if population collapses
-      if(nrow(population) == 0) break
-      
-      # stop if mutant is lost or fixes
-      if(all(step > burnin_steps, p0 > 0, population$L1 == 1, population$L2 == 1)) break
-      if(all(step > burnin_steps, p0 < 1, population$L1 == 2, population$L2 == 2)) break
-      
-      # update fecundity due to change in population size,
-      # update mortality due to aging
-      population =
-         population |>
-         mutate(
-            Time = time,
-            age = interval + age
-         ) |>
-         rowwise() |>
-         mutate(phenotype = Phenotype(L1, L2, dominance)) |>
-         ungroup() |>
-         mutate(
-            mu0 = c1[phenotype],
-            mup0 = c2[phenotype],
-            mortality = 
-              Mortality(
-                age = age,
-                N = n(),
-                mu0 = mu0, 
-                mup0 = mup0,
-                density_dependence = density_dependence
-              ),
-            fecundity = 
-               ifelse(
-                  sex == 'F',
-                  Fecundity(
-                     model = 'exponential', 
-                     N = n(), 
-                     K = carrying_capacity, 
-                     f0 = intrinsic_fecundity
-                  ),
-                  0
-               )
-         )
-      
-      if(all(population$sex == 'M')) next
-      if(all(population$sex != 'M')) next
-      
-      # births
-      males = 
-         population |>
-         filter(sex == 'M')
-      
-      females = 
-         population |>
-         filter(sex == 'F') |>
-         mutate(
-            mate = resample(seq(nrow(males)), replace = TRUE, size = n()),
-            mate_L1 = males$L1[mate],
-            mate_L2 = males$L2[mate],
-            number_of_offspring = rpois(n = n(), lambda = interval * fecundity)
-         ) 
-      
-      offspring = 
-         females |>
-         rowwise() |>
-         reframe(
-            Time = time, 
-            age = 0,
-            sex = resample(c('F', 'M'), replace = TRUE, size = number_of_offspring),
-            L1 = resample(c(L1, L2), replace = TRUE, size = number_of_offspring),
-            L2 = resample(c(mate_L1, mate_L2), replace = TRUE, size = number_of_offspring),
-            phenotype = Phenotype(L1, L2, dominance)
-         ) |>
-         ungroup() |>
-         mutate(
-           mu0 = c1[phenotype],
-           mup0 = c2[phenotype],
-           mortality = 
-             Mortality(
-               age = 0,
-               N = n() + nrow(population),
-               mu0 = mu0, 
-               mup0 = mup0,
-               density_dependence = density_dependence
-             ),
-           fecundity = 
-             ifelse(
-               sex == 'F',
-               Fecundity(
-                 model = 'exponential', 
-                 N = n() + nrow(population), 
-                 K = carrying_capacity, 
-                 f0 = intrinsic_fecundity
-               ),
-               0
-             )
-         )
-      
-      # add offspring to the population
-      population =
-         population |>
-         bind_rows(offspring)
-      
-      # insert mutants at proportion p0 when time == burnin
-      if(step == burnin_steps){
-        index = resample(1:nrow(population), round(p0 * nrow(population)))
-        
-        mutants = 
-          population[index, ] |>
-          mutate(
-            age = 0,
-            L1 = 2,
-            L2 = 2
-          ) |>
-          rowwise() |>
-          mutate(phenotype = Phenotype(L1, L2, dominance)) |>
-          ungroup() |>
-          mutate(
-            mu0 = c1[phenotype],
-            mup0 = c2[phenotype],
-            mortality = 
-              Mortality(
-                age = 0,
-                N = n(),
-                mu0 = mu0, 
-                mup0 = mup0,
-                density_dependence = density_dependence
-              )
-          )
-        
-        population[index, ] = mutants
-      }
-      
-      # record outcome
-      if(save == TRUE & time %% 10 == 0){
-         record =
-            record |>
-            bind_rows(population)
-      }
-   }
-   
-   parms = 
-      tibble(
-         ID,
-         model,
-         N0,
-         p0,
-         mutant_type,
-         dominance,
-         carrying_capacity,
-         interval,
-         intrinsic_fecundity,
-         m0_wt,
-         m0_mutant,
-         mp0_wt,
-         mp0_mutant,
-         burnin,
-         maxtime,
-         seed,
-         save
-      )
-   
-   if(save){
-      return(
-         parms |> 
-            bind_cols(
-               record |> 
-                  bind_rows(population) |>
-                  rename(time = Time)
-            )
-      )
-   }
-   
-   if(!save){
-      return(
-         parms |> 
-            bind_cols(
-               population |> 
-                  rename(time = Time)
-            )
-      )
-   }
-      
-   
-}
-
-
-# Linear Model
-Linear = \(
-   ID,
-   model,
-   N0,
-   p0,
-   mutant_type,
-   dominance,
-   carrying_capacity,
-   interval,
-   intrinsic_fecundity,
-   m0_wt,
-   m0_mutant,
-   mp0_wt,
-   mp0_mutant,
-   burnin,
-   maxtime,
-   seed,
-   save
-){
-   set.seed(seed)
-   
-   c1 = c(m0_wt, m0_mutant, (m0_wt + m0_mutant) / 2)
-   c2 = c(mp0_wt, mp0_mutant, (mp0_wt + mp0_mutant) / 2)
-   
-   density_dependence = 1 / carrying_capacity
-   
-   time = 0
-   step = 0
-   burnin_steps = floor(burnin / interval)
-   
-   population = 
-      tibble(
-         Time = time,
-         age = 0,
-         sex = rep(c('F', 'M'), N0 / 2),
-         L1 = 1,
-         L2 = 1
-      ) |>
-      rowwise() |>
-      mutate(phenotype = Phenotype(L1, L2, dominance)) |>
-      ungroup() |>
-      mutate(
-         mu0 = c1[phenotype],
-         mup0 = c2[phenotype],
-         mortality = 
-           Mortality(
-             age = age,
-             N = n(),
-             mu0 = mu0, 
-             mup0 = mup0,
-             density_dependence = density_dependence
-           ),
-         fecundity = 0
-      )
-   
-   queen_ID = with(population, resample(which(sex == 'F'), size = 1))
-   queen_phenotype = population$phenotype[queen_ID]
-   population$sex[queen_ID] = 'Q'
-   population$fecundity[queen_ID] = 
-      Fecundity(
-         model = 'linear', 
-         N = nrow(population), 
-         K = carrying_capacity, 
-         f0 = intrinsic_fecundity
-      )
-   
-   record = population
-   
-   while(time < maxtime){
-      
-      # update time
-      time = time + interval
-      step = step + 1
-      
-      # deaths
-      death = rbinom(n = nrow(population), size = 1, p = interval * population$mortality)
-      population = population[death == 0, ]
-      
-      # stop if population collapses
-      if(nrow(population) == 0) break
-      
-      # stop if mutant is lost or fixes
-      if(all(step > burnin_steps, p0 > 0, population$L1 == 1, population$L2 == 1)) break
-      if(all(step > burnin_steps, p0 < 1, population$L1 == 2, population$L2 == 2)) break
-      
-      # update mortality due to aging
-      population =
-         population |>
-         mutate(
-            Time = time,
-            age = interval + age
-         ) |>
-         rowwise() |>
-         mutate(phenotype = Phenotype(L1, L2, dominance)) |>
-         ungroup() |>
-         mutate(
-            mu0 = c1[phenotype],
-            mup0 = c2[phenotype],
-            mortality = 
-              Mortality(
-                age = age,
-                N = nrow(population),
-                mu0 = mu0, 
-                mup0 = mup0,
-                density_dependence = density_dependence
-              )
-         )
-      
-      # don't bother with reproduction if only males are left or if all males are gone
-      if(all(population$sex == 'M')) next
-      if(all(population$sex != 'M')) next
-      
-      # has the queen died?
-      if(all(population$sex != 'Q')){
-         queen_ID = with(population, resample(which(sex == 'F'), size = 1))
-         population$sex[queen_ID] = 'Q'
-      }
-      
-      # update queen fecundity changes due to change in population size
-      population = 
-         population |>
-         mutate(
-            fecundity = 
-               ifelse(
-                  sex == 'Q',
-                  Fecundity(
-                    model = 'linear', 
-                    N = nrow(population), 
-                    K = carrying_capacity, 
-                    f0 = intrinsic_fecundity
-                  ),
-                  0
-               )
-         )
-      
-      # births
-      males = 
-         population |>
-         filter(sex == 'M')
-      
-      queen = 
-         population |>
-         filter(sex == 'Q') |>
-         mutate(
-            mate = resample(seq(nrow(males)), size = 1),
-            mate_L1 = males$L1[mate],
-            mate_L2 = males$L2[mate],
-            number_of_offspring = rpois(n = 1, lambda = interval * fecundity)
-         ) 
-      
-      offspring = 
-         queen |>
-         rowwise() |>
-         reframe(
-            Time = time, 
-            age = 0,
-            sex = resample(c('F', 'M'), replace = TRUE, size = number_of_offspring),
-            L1 = resample(c(L1, L2), replace = TRUE, size = number_of_offspring),
-            L2 = resample(c(mate_L1, mate_L2), replace = TRUE, size = number_of_offspring)
-         ) |>
-         mutate(phenotype = Phenotype(L1, L2, dominance)) |>
-         ungroup() |>
-         mutate(
-            mu0 = c1[phenotype],
-            mup0 = c2[phenotype],
-            mortality = 
-              Mortality(
-                age = age,
-                N = n() + nrow(population),
-                mu0 = mu0, 
-                mup0 = mup0,
-                density_dependence = density_dependence
-              ),
-            fecundity = 0
-         )
-         
-      # add offspring to the population
-      population =
-         population |>
-         bind_rows(offspring)
-      
-      # insert mutants at proportion p0 when time == burnin
-      if(step == burnin_steps){
-        index = resample(1:nrow(population), round(p0 * nrow(population)))
-        
-        mutants = 
-          population[index, ] |> 
-          mutate(
-            age = 0,
-            L1 = 2,
-            L2 = 2
-          ) |>
-          rowwise() |>
-          mutate(phenotype = Phenotype(L1, L2, dominance)) |>
-          ungroup() |>
-          mutate(
-            mu0 = c1[phenotype],
-            mup0 = c2[phenotype],
-            mortality = 
-              Mortality(
-                age = 0,
-                N = n(),
-                mu0 = mu0, 
-                mup0 = mup0,
-                density_dependence = density_dependence
-              )
-          )
-        
-        population[index, ] = mutants
-      }
-      
-      # record outcome
-      if(save == TRUE & time %% 10 == 0){
-         record =
-            record |>
-            bind_rows(population)
-      }
-   }
-   
-   parms = 
-      tibble(
-         ID,
-         model,
-         N0,
-         p0,
-         mutant_type,
-         dominance,
-         carrying_capacity,
-         interval,
-         intrinsic_fecundity,
-         m0_wt,
-         m0_mutant,
-         mp0_wt,
-         mp0_mutant,
-         burnin,
-         maxtime,
-         seed,
-         save
-      )
-   
-   if(save){
-      return(
-         parms |> 
-            bind_cols(
-               record |> 
-                  bind_rows(population) |>
-                  rename(time = Time)
-            )
-      )
-   }
-   
-   if(!save){
-      return(
-         parms |> 
-            bind_cols(
-               population |> 
-                  rename(time = Time)
-            )
-      )
-   }
-
-}
-
-
-# Execute simulation runs specified in parameters
-Simulate = 
-   \(
-      parameters, 
-      save.data, 
-      dir.path
-   ){
-      result = 
-         parameters |>
-         future_pmap_dfr(
-            .f = Model,
-            .options = furrr_options(seed = NULL)
-         )
-      
-      if(save.data){
-         filename = paste0(dir.path, 'results.RDS')
-         saveRDS(result, filename)
-      } 
-      
-      if(!save.data) return(result)
-   }
-
